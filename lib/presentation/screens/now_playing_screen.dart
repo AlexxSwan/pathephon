@@ -285,7 +285,7 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
-                          nrmEnabled ? Icons.graphic_eq : Icons.graphic_eq_outlined,
+                          nrmEnabled ? Icons.equalizer : Icons.equalizer_outlined,
                           size: 20,
                           color: nrmEnabled ? p.accentHot : p.textMuted,
                         ),

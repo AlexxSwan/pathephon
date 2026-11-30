@@ -713,7 +713,7 @@ class _NowPlayingWinampState extends ConsumerState<NowPlayingWinamp> {
                               color: isCurrent ? WinampColors.lcdText.withOpacity(0.08) : Colors.transparent,
                               padding: const EdgeInsets.symmetric(horizontal: 4),
                               child: Row(children: [
-                                SizedBox(width: 22, child: Text('${(i + 1).toString().padLeft(2, '0')}',
+                                SizedBox(width: 36, child: Text('${i + 1}',
                                   style: lcdStyle(size: 12,
                                     color: isCurrent ? WinampColors.lcdText : WinampColors.textMuted))),
                                 Expanded(child: Text(

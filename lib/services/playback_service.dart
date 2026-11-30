@@ -349,7 +349,19 @@ class JustAudioPlaybackService implements PlaybackService {
     } catch (_) {}
   }
 
+  // Phase 48: debounce — prevent duplicate readTags calls for the same file.
+  String? _lastTagsFilePath;
+  DateTime? _lastTagsCallTime;
+
   Future<void> _readTagsAndUpdate(String filePath) async {
+    // Debounce: skip if called for the same file within 3 seconds.
+    final now = DateTime.now();
+    if (filePath == _lastTagsFilePath && _lastTagsCallTime != null &&
+        now.difference(_lastTagsCallTime!) < const Duration(seconds: 3)) {
+      return;
+    }
+    _lastTagsFilePath = filePath;
+    _lastTagsCallTime = now;
     try {
       final tags = await _tagChannel.invokeMethod<Map>('readTags', {'path': filePath});
       if (tags == null) return;

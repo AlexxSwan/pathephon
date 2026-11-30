@@ -111,11 +111,21 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
     private fun scanLoudness(path: String, uri: String = ""): Double {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var afd: android.content.res.AssetFileDescriptor? = null
         try {
-            // Phase 46: handle both file paths and content:// URIs.
+            // Phase 46/47: handle both file paths and content:// URIs.
+            // MediaExtractor does NOT have setDataSource(Context, Uri) —
+            // that's MediaPlayer only. For content URIs, open an
+            // AssetFileDescriptor and use setDataSource(FileDescriptor).
             if (uri.isNotEmpty() && uri.startsWith("content://")) {
                 val ctx = context ?: return -20.0
-                extractor.setDataSource(ctx, android.net.Uri.parse(uri))
+                afd = ctx.contentResolver.openAssetFileDescriptor(
+                    android.net.Uri.parse(uri), "r")
+                if (afd == null) {
+                    Log.w(TAG, "scanLoudness: could not open content URI: $uri")
+                    return -20.0
+                }
+                extractor.setDataSource(afd.fileDescriptor)
             } else if (path.isNotEmpty()) {
                 extractor.setDataSource(path)
             } else {
@@ -216,6 +226,7 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+            try { afd?.close() } catch (_: Exception) {}
         }
     }
 

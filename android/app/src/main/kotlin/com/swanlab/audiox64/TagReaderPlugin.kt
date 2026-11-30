@@ -112,11 +112,12 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         var afd: android.content.res.AssetFileDescriptor? = null
+        var fis: java.io.FileInputStream? = null
         try {
-            // Phase 46/47: handle both file paths and content:// URIs.
-            // MediaExtractor does NOT have setDataSource(Context, Uri) —
-            // that's MediaPlayer only. For content URIs, open an
-            // AssetFileDescriptor and use setDataSource(FileDescriptor).
+            // Phase 49: Use FileInputStream + FileDescriptor for file paths.
+            // MediaExtractor.setDataSource(String) treats the string as a URL,
+            // which breaks on paths with spaces and non-ASCII (Cyrillic) chars.
+            // FileDescriptor bypasses all path encoding issues.
             if (uri.isNotEmpty() && uri.startsWith("content://")) {
                 val ctx = context ?: return -20.0
                 afd = ctx.contentResolver.openAssetFileDescriptor(
@@ -127,7 +128,13 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
                 }
                 extractor.setDataSource(afd.fileDescriptor)
             } else if (path.isNotEmpty()) {
-                extractor.setDataSource(path)
+                val file = java.io.File(path)
+                if (!file.exists()) {
+                    Log.w(TAG, "scanLoudness: file not found: $path")
+                    return -20.0
+                }
+                fis = java.io.FileInputStream(file)
+                extractor.setDataSource(fis.fd)
             } else {
                 return -20.0
             }
@@ -142,8 +149,9 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
                     break
                 }
             }
+            Log.i(TAG, "scanLoudness: path=$path trackCount=${extractor.trackCount} audioTrackIdx=$audioTrackIdx")
             if (audioTrackIdx < 0 || format == null) {
-                Log.w(TAG, "scanLoudness: no audio track in $path")
+                Log.w(TAG, "scanLoudness: no audio track in $path (tracks=${extractor.trackCount})")
                 return -20.0
             }
             extractor.selectTrack(audioTrackIdx)
@@ -227,6 +235,7 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
             try { afd?.close() } catch (_: Exception) {}
+            try { fis?.close() } catch (_: Exception) {}
         }
     }
 

@@ -387,6 +387,8 @@ class _NowPlayingWinampState extends ConsumerState<NowPlayingWinamp> {
     final duration = snap?.duration ?? Duration.zero;
     final shuffle = snap?.shuffle ?? false;
     final repeatMode = snap?.repeatMode ?? RepeatMode.off;
+    final nrmEnabled = snap?.loudnessEnabled ?? true;
+    final nrmGainDb = snap?.loudnessGainDb;
 
     if (track != null) _startTitleScroll(track.title);
 
@@ -579,7 +581,7 @@ class _NowPlayingWinampState extends ConsumerState<NowPlayingWinamp> {
                   ],
                 ),
               ),
-              // Row 2: EQ PL SHF REP (2x size, spaceBetween for full-width distribution)
+              // Row 2: EQ PL SHF REP NRM (spaceBetween for full-width distribution)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 2, horizontal: 4),
                 child: Row(
@@ -602,6 +604,18 @@ class _NowPlayingWinampState extends ConsumerState<NowPlayingWinamp> {
                         };
                         playback.setRepeatMode(next);
                       }),
+                    // Phase 45: NRM button — RMS loudness normalization toggle.
+                    // Label shows gain in dB when active (e.g. "-6.0"),
+                    // "NRM~" while scanning, "NRM" when inactive.
+                    _WinampToggleButton(
+                      label: nrmEnabled
+                          ? (nrmGainDb != null
+                              ? '${nrmGainDb!.toStringAsFixed(1)}'
+                              : 'NRM~')
+                          : 'NRM',
+                      active: nrmEnabled,
+                      onTap: () => playback.setLoudnessEnabled(!nrmEnabled),
+                    ),
                   ],
                 ),
               ),

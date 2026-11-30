@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
@@ -37,6 +38,7 @@ abstract class PlaybackService {
   Future<void> setVolume(double volume);
   Future<void> setSpeed(double speed);
   Future<void> setReplayGain(ReplayGainMode mode);
+  Future<void> setLoudnessEnabled(bool enabled);
   Future<void> setEqualizerBands(List<double> gainsDb, {required bool enabled});
   Future<void> restoreSavedQueue();
   Map<String, dynamic> getStatistics();
@@ -49,15 +51,20 @@ class PlaybackSnapshot {
     required this.position, required this.duration, required this.isPlaying,
     required this.isBuffering, required this.shuffle,
     required this.repeatMode, required this.replayGainMode,
+    required this.loudnessEnabled, required this.loudnessGainDb,
   });
   final Track? current; final List<Track> queue; final int index;
   final Duration position; final Duration duration;
   final bool isPlaying; final bool isBuffering; final bool shuffle;
   final RepeatMode repeatMode; final ReplayGainMode replayGainMode;
+  // Phase 45: RMS-based loudness normalization state.
+  final bool loudnessEnabled;       // NRM on/off
+  final double? loudnessGainDb;     // applied gain in dB (null = scanning)
   static PlaybackSnapshot empty = PlaybackSnapshot(
     current: null, queue: const [], index: 0, position: Duration.zero,
     duration: Duration.zero, isPlaying: false, isBuffering: false,
     shuffle: false, repeatMode: RepeatMode.off, replayGainMode: ReplayGainMode.off,
+    loudnessEnabled: true, loudnessGainDb: null,
   );
 }
 
@@ -96,11 +103,13 @@ class JustAudioPlaybackService implements PlaybackService {
   // When playback starts/resumes, we call reclaimPriority() to steal
   // MediaSession priority back from MAX (ru.oneme.app).
   bool _wasPlaying = false;
-  // Phase 44: RMS-based loudness normalization.
-  // Tracks the last filePath we normalized for, to avoid redundant scans.
+  // Phase 44/45: RMS-based loudness normalization.
   String? _lastLoudnessFilePath;
   static const _loudnessKeyPrefix = 'pathephon.loudness.';
   static const _loudnessTargetDb = -16.0;
+  static const _loudnessEnabledKey = 'pathephon.loudness.enabled';
+  bool _loudnessEnabled = true;      // persisted in SharedPreferences
+  double? _loudnessGainDb;           // last applied gain (for UI display)
 
   final _stateController = StreamController<PlaybackSnapshot>.broadcast();
   final _sessionIdController = StreamController<int>.broadcast();
@@ -248,6 +257,10 @@ class JustAudioPlaybackService implements PlaybackService {
     _notifyNativePlaybackState(false);
     crashLogger.log('initial playbackState pushed');
 
+    // Phase 45: load loudness normalization enabled flag from prefs.
+    _loudnessEnabled = _prefs.getBool(_loudnessEnabledKey) ?? true;
+    crashLogger.log('loudness normalization: $_loudnessEnabled');
+
     _initCompleter.complete();
     crashLogger.log('_init() DONE');
   }
@@ -393,6 +406,8 @@ class JustAudioPlaybackService implements PlaybackService {
         isPlaying: st.playing,
         isBuffering: st.processingState == ProcessingState.loading || st.processingState == ProcessingState.buffering,
         shuffle: _shuffle, repeatMode: _repeat, replayGainMode: _rg,
+        loudnessEnabled: _loudnessEnabled,
+        loudnessGainDb: _loudnessGainDb,
       ));
     } catch (e, st) {
       crashLogger.error('_emitState failed', e, st);
@@ -447,6 +462,7 @@ class JustAudioPlaybackService implements PlaybackService {
         position: savedPos, duration: _player.duration ?? Duration.zero,
         isPlaying: false, isBuffering: false,
         shuffle: _shuffle, repeatMode: _repeat, replayGainMode: _rg,
+        loudnessEnabled: _loudnessEnabled, loudnessGainDb: _loudnessGainDb,
       ));
     } catch (e, st) {
       crashLogger.error('restoreSavedQueue failed', e, st);
@@ -692,11 +708,20 @@ class JustAudioPlaybackService implements PlaybackService {
 
   Future<void> _doLoudnessNormalization(String filePath) async {
     try {
+      // Phase 45: if normalization is disabled, play at full volume.
+      if (!_loudnessEnabled) {
+        await _player.setVolume(1.0);
+        _loudnessGainDb = 0.0;
+        _emitState(_player.playerState);
+        return;
+      }
       final cacheKey = '$_loudnessKeyPrefix$filePath';
       double? rmsDb = _prefs.getDouble(cacheKey);
       if (rmsDb == null) {
         // Not cached — play at default volume while scanning.
         await _player.setVolume(1.0);
+        _loudnessGainDb = null; // null = scanning
+        _emitState(_player.playerState);
         crashLogger.log('Loudness: scanning "$filePath"...');
         try {
           rmsDb = await _tagChannel.invokeMethod<double>('scanLoudness', {'path': filePath});
@@ -708,7 +733,6 @@ class JustAudioPlaybackService implements PlaybackService {
           await _prefs.setDouble(cacheKey, rmsDb);
           crashLogger.log('Loudness: cached "$filePath" -> ${rmsDb.toStringAsFixed(1)} dB');
         } else {
-          // Store a sentinel so we don't retry on every play.
           await _prefs.setDouble(cacheKey, -20.0);
           rmsDb = -20.0;
         }
@@ -722,7 +746,12 @@ class JustAudioPlaybackService implements PlaybackService {
       }
       final volume = ReplayGainApplier.rmsToVolume(rmsDb, targetDb: _loudnessTargetDb);
       await _player.setVolume(volume);
-      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> volume=${volume.toStringAsFixed(2)}');
+      // Compute gain for display: gain = 20 * log10(volume).
+      _loudnessGainDb = volume > 0
+          ? (20.0 * math.log(volume) / math.ln10)
+          : -60.0;
+      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> volume=${volume.toStringAsFixed(2)} gain=${_loudnessGainDb!.toStringAsFixed(1)}dB');
+      _emitState(_player.playerState);
     } catch (e, st) {
       crashLogger.error('Loudness normalization failed for "$filePath"', e, st);
     }
@@ -741,6 +770,29 @@ class JustAudioPlaybackService implements PlaybackService {
       );
       await _player.setVolume(volume);
     } catch (e, st) { crashLogger.error('setReplayGain($mode) failed', e, st); }
+  }
+
+  /// Phase 45: Toggle RMS-based loudness normalization on/off.
+  /// Persisted in SharedPreferences. When enabled, re-applies normalization
+  /// to the current track. When disabled, sets volume to 1.0.
+  @override
+  Future<void> setLoudnessEnabled(bool enabled) async {
+    try {
+      _loudnessEnabled = enabled;
+      await _prefs.setBool(_loudnessEnabledKey, enabled);
+      crashLogger.log('setLoudnessEnabled: $enabled');
+      if (_queue.isEmpty) return;
+      if (enabled) {
+        // Re-apply normalization to current track.
+        _lastLoudnessFilePath = null; // force re-apply
+        _applyLoudnessNormalization();
+      } else {
+        // Disabled: play at full volume.
+        await _player.setVolume(1.0);
+        _loudnessGainDb = 0.0;
+        _emitState(_player.playerState);
+      }
+    } catch (e, st) { crashLogger.error('setLoudnessEnabled($enabled) failed', e, st); }
   }
 
   @override

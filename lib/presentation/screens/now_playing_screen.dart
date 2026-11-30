@@ -205,6 +205,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
     final queue = snap?.queue ?? const <Track>[];
     final currentIndex = snap?.index ?? 0;
     final duration = snap?.duration ?? Duration.zero;
+    final nrmEnabled = snap?.loudnessEnabled ?? true;
+    final nrmGainDb = snap?.loudnessGainDb;
 
     return Scaffold(
       body: SafeArea(
@@ -267,6 +269,42 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                   tooltip: _showPlaylist ? 'Скрыть очередь' : 'Показать очередь',
                   color: _showPlaylist ? p.accentHot : p.textMuted,
                   onPressed: () => setState(() => _showPlaylist = !_showPlaylist),
+                ),
+                // Phase 45: NRM (loudness normalization) toggle.
+                // Shows gain in dB below icon when active (e.g. "-6.0"),
+                // "---" while scanning, nothing when inactive.
+                GestureDetector(
+                  onTap: () => playback.setLoudnessEnabled(!nrmEnabled),
+                  child: Tooltip(
+                    message: nrmEnabled
+                        ? (nrmGainDb != null
+                            ? 'Нормализация: ${nrmGainDb!.toStringAsFixed(1)} dB'
+                            : 'Нормализация: сканирование...')
+                        : 'Нормализация выключена',
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          nrmEnabled ? Icons.graphic_eq : Icons.graphic_eq_outlined,
+                          size: 20,
+                          color: nrmEnabled ? p.accentHot : p.textMuted,
+                        ),
+                        if (nrmEnabled) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            nrmGainDb != null
+                                ? '${nrmGainDb!.toStringAsFixed(1)}'
+                                : '---',
+                            style: TextStyle(
+                              fontSize: 9,
+                              color: nrmEnabled ? p.accentHot : p.textMuted,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),            Padding(

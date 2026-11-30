@@ -87,13 +87,14 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
             }
             "scanLoudness" -> {
                 val path = call.argument<String>("path") ?: ""
-                if (path.isEmpty()) {
-                    result.error("ERROR", "path required", null)
+                val uri = call.argument<String>("uri") ?: ""
+                if (path.isEmpty() && uri.isEmpty()) {
+                    result.error("ERROR", "path or uri required", null)
                     return
                 }
                 // Run on background thread — MediaCodec decode takes 1-2 seconds.
                 bgExecutor.execute {
-                    val loudness = scanLoudness(path)
+                    val loudness = scanLoudness(path, uri)
                     mainHandler.post { result.success(loudness) }
                 }
             }
@@ -101,17 +102,25 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
         }
     }
 
-    /// Phase 44: Scan RMS loudness of an audio file.
+    /// Phase 44/46: Scan RMS loudness of an audio file.
     /// Decodes ~3 seconds from the middle of the track via MediaExtractor +
     /// MediaCodec, computes RMS of 16-bit PCM samples, returns RMS in dB.
-    /// Used for automatic volume normalization across tracks.
+    /// Handles both file paths and content:// URIs.
     /// Returns a Double (RMS in dB, typically -25..-5 for music).
-    /// Returns -20.0 (default) on any failure.
-    private fun scanLoudness(path: String): Double {
+    /// Returns -20.0 (failure sentinel) on any error.
+    private fun scanLoudness(path: String, uri: String = ""): Double {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            extractor.setDataSource(path)
+            // Phase 46: handle both file paths and content:// URIs.
+            if (uri.isNotEmpty() && uri.startsWith("content://")) {
+                val ctx = context ?: return -20.0
+                extractor.setDataSource(ctx, android.net.Uri.parse(uri))
+            } else if (path.isNotEmpty()) {
+                extractor.setDataSource(path)
+            } else {
+                return -20.0
+            }
             var audioTrackIdx = -1
             var format: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {

@@ -441,6 +441,9 @@ class JustAudioPlaybackService implements PlaybackService {
       } catch (_) {}
       crashLogger.log('Restored: shuffle=$_shuffle, repeat=$_repeat');
 
+      // Phase 46: scan durations for restored tracks in the background.
+      _scanDurationsInBackground();
+
       final raw = _prefs.getString(_queueKey);
       if (raw == null) return;
       final list = jsonDecode(raw) as List;
@@ -480,6 +483,7 @@ class JustAudioPlaybackService implements PlaybackService {
         for (final s in sources) { await currentSource.add(s); }
       }
       await _saveQueue();
+      _scanDurationsInBackground();
     } catch (e, st) {
       crashLogger.error('addToQueue failed', e, st);
     }
@@ -516,6 +520,7 @@ class JustAudioPlaybackService implements PlaybackService {
       _notifyNativePlaybackState(true);
       crashLogger.log('playQueue: playing "${tracks[initial].title}"');
       await _saveQueue();
+      _scanDurationsInBackground();
       _requestBatteryExemptionIfNeeded();
     } catch (e, st) {
       crashLogger.error('playQueue(startIndex=$startIndex, count=${tracks.length}) FAILED', e, st);
@@ -679,6 +684,60 @@ class JustAudioPlaybackService implements PlaybackService {
   }
 
   // ===========================================================================
+  // Phase 46: Background duration scanner
+  // ===========================================================================
+  //
+  // When tracks are added to the queue (folder, playlist, restore), their
+  // durationMs may be 0 (unknown). This method scans them in the background
+  // using readTags (MediaMetadataRetriever) and updates the queue.
+  // Processes one track at a time to avoid blocking. Emits state after each
+  // update so the UI reflects the new duration immediately.
+
+  bool _isScanningDurations = false;
+
+  void _scanDurationsInBackground() {
+    if (_isScanningDurations) return;
+    _isScanningDurations = true;
+    Future(() async {
+      try {
+        int scanned = 0;
+        for (var i = 0; i < _queue.length; i++) {
+          // Re-check bounds — queue might change during scan.
+          if (i >= _queue.length) break;
+          final track = _queue[i];
+          if (track.durationMs > 0) continue; // already has duration
+
+          try {
+            final tags = await _tagChannel.invokeMethod<Map>('readTags', {'path': track.filePath});
+            if (tags == null) continue;
+            final durStr = tags['durationMs'] as String?;
+            final dur = int.tryParse(durStr ?? '') ?? 0;
+            if (dur > 0 && i < _queue.length) {
+              final newList = List<Track>.from(_queue);
+              newList[i] = track.copyWith(durationMs: dur);
+              _queue = List.unmodifiable(newList);
+              _emitState(_player.playerState);
+              scanned++;
+              // Save queue periodically (not every track — too slow).
+              if (scanned % 5 == 0) _saveQueue();
+            }
+          } catch (e) {
+            // Skip this track, continue with the next.
+          }
+        }
+        if (scanned > 0) {
+          await _saveQueue();
+          crashLogger.log('Duration scan: $scanned tracks updated');
+        }
+      } catch (e, st) {
+        crashLogger.error('Duration background scan failed', e, st);
+      } finally {
+        _isScanningDurations = false;
+      }
+    });
+  }
+
+  // ===========================================================================
   // Phase 44: RMS-based loudness normalization (automatic, no user intervention)
   // ===========================================================================
   //
@@ -729,12 +788,15 @@ class JustAudioPlaybackService implements PlaybackService {
           crashLogger.log('Loudness: scan failed for "$filePath": $e');
           rmsDb = null;
         }
-        if (rmsDb != null) {
+        // Phase 46: only cache REAL scan results (not the -20.0 failure sentinel).
+        // This way, failed scans will retry on the next play.
+        if (rmsDb != null && rmsDb > -19.0) {
           await _prefs.setDouble(cacheKey, rmsDb);
           crashLogger.log('Loudness: cached "$filePath" -> ${rmsDb.toStringAsFixed(1)} dB');
         } else {
-          await _prefs.setDouble(cacheKey, -20.0);
+          // Scan failed — don't cache, will retry next time.
           rmsDb = -20.0;
+          crashLogger.log('Loudness: scan returned failure sentinel, not cached');
         }
       }
       // Check if we're still on the same track (might have changed during scan).
@@ -744,13 +806,14 @@ class JustAudioPlaybackService implements PlaybackService {
         crashLogger.log('Loudness: track changed during scan, skipping apply');
         return;
       }
-      final volume = ReplayGainApplier.rmsToVolume(rmsDb, targetDb: _loudnessTargetDb);
+      // Phase 46: compute gain from the FORMULA (not from the volume),
+      // so it shows the intended correction even when volume is clamped to 1.0.
+      // gain = target - rms, clamped to [-12, +6] dB.
+      final gainDb = (_loudnessTargetDb - (rmsDb ?? -20.0)).clamp(-12.0, 6.0);
+      final volume = math.pow(10.0, gainDb / 20.0).toDouble().clamp(0.0, 1.0);
       await _player.setVolume(volume);
-      // Compute gain for display: gain = 20 * log10(volume).
-      _loudnessGainDb = volume > 0
-          ? (20.0 * math.log(volume) / math.ln10)
-          : -60.0;
-      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> volume=${volume.toStringAsFixed(2)} gain=${_loudnessGainDb!.toStringAsFixed(1)}dB');
+      _loudnessGainDb = gainDb;
+      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> gain=${gainDb.toStringAsFixed(1)}dB volume=${volume.toStringAsFixed(2)}');
       _emitState(_player.playerState);
     } catch (e, st) {
       crashLogger.error('Loudness normalization failed for "$filePath"', e, st);

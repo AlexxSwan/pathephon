@@ -156,16 +156,35 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
             }
             extractor.selectTrack(audioTrackIdx)
             val mime = format.getString(MediaFormat.KEY_MIME) ?: "audio/mpeg"
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(format, null, null, 0)
-            codec.start()
+            Log.i(TAG, "scanLoudness: mime=$mime format=$format")
+            try {
+                codec = MediaCodec.createDecoderByType(mime)
+                Log.i(TAG, "scanLoudness: codec created for $mime")
+            } catch (e: Exception) {
+                Log.e(TAG, "scanLoudness: createDecoderByType FAILED for mime=$mime: ${e.message}")
+                return -20.0
+            }
+            try {
+                codec.configure(format, null, null, 0)
+                codec.start()
+                Log.i(TAG, "scanLoudness: codec configured + started")
+            } catch (e: Exception) {
+                Log.e(TAG, "scanLoudness: configure/start FAILED: ${e.message}")
+                return -20.0
+            }
 
             // Seek to 30% of the track (avoid silence at start/end).
             val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                 format.getLong(MediaFormat.KEY_DURATION)
             } else 0L
+            Log.i(TAG, "scanLoudness: durationUs=$durationUs")
             if (durationUs > 0) {
-                extractor.seekTo(durationUs * 30 / 100, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                try {
+                    extractor.seekTo(durationUs * 30 / 100, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    Log.i(TAG, "scanLoudness: seeked to ${durationUs * 30 / 100}us")
+                } catch (e: Exception) {
+                    Log.w(TAG, "scanLoudness: seek failed, reading from start: ${e.message}")
+                }
             }
 
             val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
@@ -176,9 +195,14 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
             var sumSquares = 0.0
             var inputDone = false
             var outputDone = false
+            var iterations = 0
+            var inputBuffersQueued = 0
+            var outputBuffersReceived = 0
             val info = MediaCodec.BufferInfo()
+            val maxIterations = 2000  // safety limit (~20 sec at 10ms/iter)
 
-            while (!outputDone && samplesCollected < samplesToCollect) {
+            while (!outputDone && samplesCollected < samplesToCollect && iterations < maxIterations) {
+                iterations++
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10000)
                     if (inIdx >= 0) {
@@ -188,9 +212,11 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
                             if (sampleSize < 0) {
                                 codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
+                                Log.i(TAG, "scanLoudness: input EOS after $inputBuffersQueued buffers")
                             } else {
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
                                 extractor.advance()
+                                inputBuffersQueued++
                             }
                         }
                     }
@@ -198,17 +224,18 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
 
                 val outIdx = codec.dequeueOutputBuffer(info, 10000)
                 if (outIdx >= 0) {
+                    outputBuffersReceived++
                     val outBuf = codec.getOutputBuffer(outIdx)
                     if (outBuf != null && info.size > 0) {
-                        // Decode 16-bit PCM samples (interleaved L/R for stereo).
-                        // Byte order: native (little-endian on ARM/x86).
+                        // Phase 50 FIX: use getShort() instead of get() — reads
+                        // 16-bit PCM samples correctly (was reading single bytes).
                         val sb = outBuf.duplicate().order(ByteOrder.nativeOrder())
                         sb.position(info.offset)
                         sb.limit(info.offset + info.size)
                         val numShorts = info.size / 2
-                        for (i in 0 until numShorts) {
+                        for (j in 0 until numShorts) {
                             if (samplesCollected >= samplesToCollect) break
-                            val raw = sb.get().toInt()
+                            val raw = sb.getShort().toInt()
                             val sample = raw.toDouble() / 32768.0
                             sumSquares += sample * sample
                             samplesCollected++
@@ -219,8 +246,10 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
                 }
             }
 
+            Log.i(TAG, "scanLoudness: decode loop done: iterations=$iterations inputQueued=$inputBuffersQueued outputReceived=$outputBuffersReceived samples=$samplesCollected")
+
             if (samplesCollected == 0) {
-                Log.w(TAG, "scanLoudness: no samples decoded for $path")
+                Log.w(TAG, "scanLoudness: no samples decoded for $path (in=$inputBuffersQueued out=$outputBuffersReceived iter=$iterations)")
                 return -20.0
             }
             val rms = Math.sqrt(sumSquares / samplesCollected)

@@ -111,6 +111,9 @@ class JustAudioPlaybackService implements PlaybackService {
   bool _loudnessEnabled = true;      // persisted in SharedPreferences
   double? _loudnessGainDb;           // last applied gain (for UI display)
 
+  // Phase 51: store audio session ID for LoudnessEnhancer.
+  int? _audioSessionId;
+
   final _stateController = StreamController<PlaybackSnapshot>.broadcast();
   final _sessionIdController = StreamController<int>.broadcast();
 
@@ -204,7 +207,10 @@ class JustAudioPlaybackService implements PlaybackService {
     });
 
     _player.androidAudioSessionIdStream.listen((id) {
-      if (id != null) _sessionIdController.add(id);
+      if (id != null) {
+        _sessionIdController.add(id);
+        _audioSessionId = id;
+      }
     });
 
     _allTimePlayMs = _prefs.getInt('pathephon.stats.playtime_ms') ?? 0;
@@ -818,14 +824,25 @@ class JustAudioPlaybackService implements PlaybackService {
         crashLogger.log('Loudness: track changed during scan, skipping apply');
         return;
       }
-      // Phase 46: compute gain from the FORMULA (not from the volume),
-      // so it shows the intended correction even when volume is clamped to 1.0.
+      // Phase 46/51: compute gain from the FORMULA.
       // gain = target - rms, clamped to [-12, +6] dB.
       final gainDb = (_loudnessTargetDb - (rmsDb ?? -20.0)).clamp(-12.0, 6.0);
       final volume = math.pow(10.0, gainDb / 20.0).toDouble().clamp(0.0, 1.0);
       await _player.setVolume(volume);
+      // Phase 51: if gain > 0, boost quiet tracks via LoudnessEnhancer
+      // (setVolume caps at 1.0, enhancer can go above).
+      if (_audioSessionId != null) {
+        try {
+          await _nativeChannel.invokeMethod('setLoudnessGain', {
+            'gainDb': gainDb > 0.0 ? gainDb : 0.0,
+            'audioSessionId': _audioSessionId,
+          });
+        } catch (_) {}
+      }
       _loudnessGainDb = gainDb;
-      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> gain=${gainDb.toStringAsFixed(1)}dB volume=${volume.toStringAsFixed(2)}');
+      // Phase 51: effective volume % = 10^(gain/20) * 100
+      final effectivePct = (math.pow(10.0, gainDb / 20.0) * 100).round();
+      crashLogger.log('Loudness: "$filePath" rmsDb=${rmsDb.toStringAsFixed(1)} -> gain=${gainDb.toStringAsFixed(1)}dB vol=${volume.toStringAsFixed(2)} enhancer=${gainDb > 0 ? "ON" : "off"} (${effectivePct}%)');
       _emitState(_player.playerState);
     } catch (e, st) {
       crashLogger.error('Loudness normalization failed for "$filePath"', e, st);
@@ -862,8 +879,11 @@ class JustAudioPlaybackService implements PlaybackService {
         _lastLoudnessFilePath = null; // force re-apply
         _applyLoudnessNormalization();
       } else {
-        // Disabled: play at full volume.
+        // Disabled: play at full volume + disable enhancer.
         await _player.setVolume(1.0);
+        if (_audioSessionId != null) {
+          try { await _nativeChannel.invokeMethod('setLoudnessGain', {'gainDb': 0.0, 'audioSessionId': _audioSessionId}); } catch (_) {}
+        }
         _loudnessGainDb = 0.0;
         _emitState(_player.playerState);
       }

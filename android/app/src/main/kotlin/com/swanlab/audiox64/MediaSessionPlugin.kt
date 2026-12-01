@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.MediaMetadata
+import android.media.audiofx.LoudnessEnhancer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -27,6 +28,9 @@ class MediaSessionPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var channel: MethodChannel? = null
     private var mediaSession: MediaSession? = null
     private val executor = Executors.newSingleThreadExecutor()
+    // Phase 51: LoudnessEnhancer for boosting quiet tracks above volume=1.0
+    private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var enhancerSessionId: Int = 0
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         Log.i(TAG, ">>> onAttachedToEngine START")
@@ -41,6 +45,8 @@ class MediaSessionPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         try { mediaSession?.release() } catch (e: Exception) {}
         mediaSession = null
+        try { loudnessEnhancer?.release() } catch (_: Exception) {}
+        loudnessEnhancer = null
         channel?.setMethodCallHandler(null)
         channel = null
         context = null
@@ -86,9 +92,14 @@ class MediaSessionPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     result.success(null)
                 }
                 "reclaimPriority" -> {
-                    // Phase 42: called from Dart on every track change.
-                    // Aggressively re-claims MediaSession priority from MAX.
                     reclaimPriority()
+                    result.success(null)
+                }
+                "setLoudnessGain" -> {
+                    // Phase 51: boost quiet tracks above volume=1.0
+                    val gainDb = call.argument<Double>("gainDb") ?: 0.0
+                    val sessionId = call.argument<Int>("audioSessionId") ?: 0
+                    setLoudnessGain(gainDb, sessionId)
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -294,6 +305,32 @@ class MediaSessionPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     ///   3. Re-set MediaButtonReceiver PendingIntent (in case it was dropped)
     /// This is needed because on ColorOS, MAX (ru.oneme.app) steals priority
     /// when it receives a message, and a simple setActive(true) doesn't override it.
+    /// Phase 51: Set LoudnessEnhancer gain for boosting quiet tracks.
+    /// gainDb > 0: enable enhancer (boost above volume=1.0).
+    /// gainDb <= 0: disable enhancer (volume reduction handles it).
+    private fun setLoudnessGain(gainDb: Double, sessionId: Int) {
+        try {
+            if (gainDb <= 0.0) {
+                loudnessEnhancer?.setEnabled(false)
+                Log.i(TAG, ">>> setLoudnessGain: disabled (gainDb=$gainDb)")
+                return
+            }
+            // Create or reuse enhancer for the current audio session.
+            if (loudnessEnhancer == null || enhancerSessionId != sessionId) {
+                try { loudnessEnhancer?.release() } catch (_: Exception) {}
+                loudnessEnhancer = LoudnessEnhancer(sessionId)
+                enhancerSessionId = sessionId
+                Log.i(TAG, ">>> LoudnessEnhancer created for sessionId=$sessionId")
+            }
+            val gainMb = (gainDb * 100).toInt()  // dB → millibels
+            loudnessEnhancer?.setTargetGain(gainMb)
+            loudnessEnhancer?.setEnabled(true)
+            Log.i(TAG, ">>> setLoudnessGain: gainDb=$gainDb gainMb=$gainMb enabled=true")
+        } catch (e: Exception) {
+            Log.e(TAG, ">>> setLoudnessGain FAILED: ${e.message}", e)
+        }
+    }
+
     private fun reclaimPriority() {
         val s = mediaSession ?: return
         val ctx = context ?: return

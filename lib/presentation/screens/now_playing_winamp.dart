@@ -6,6 +6,7 @@
 // ============================================================================
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -604,16 +605,24 @@ class _NowPlayingWinampState extends ConsumerState<NowPlayingWinamp> {
                         };
                         playback.setRepeatMode(next);
                       }),
-                    // Phase 45: NRM button — RMS loudness normalization toggle.
-                    // Label shows gain in dB when active (e.g. "-6.0"),
-                    // "NRM~" while scanning, "NRM" when inactive.
+                    // Phase 45/51/52: NRM button — shows volume % when active.
+                    // Color gradation: orange=reduced, green=normal, cyan=boosted.
                     _WinampToggleButton(
                       label: nrmEnabled
                           ? (nrmGainDb != null
-                              ? '${nrmGainDb!.toStringAsFixed(1)}'
+                              ? '${(math.pow(10.0, nrmGainDb! / 20.0) * 100).round()}%'
                               : 'NRM~')
                           : 'NRM',
                       active: nrmEnabled,
+                      labelColor: nrmEnabled
+                          ? (nrmGainDb == null
+                              ? Colors.amber                          // scanning
+                              : nrmGainDb! < -0.1
+                                  ? Colors.orange.shade300           // reduced (loud track)
+                                  : nrmGainDb! > 0.1
+                                      ? Colors.cyan.shade300          // boosted (quiet track)
+                                      : WinampColors.lcdText)          // normal (~100%)
+                          : null,
                       onTap: () => playback.setLoudnessEnabled(!nrmEnabled),
                     ),
                   ],
@@ -886,8 +895,9 @@ class _WinampVSlider extends StatelessWidget {
 }
 
 class _WinampToggleButton extends StatelessWidget {
-  const _WinampToggleButton({required this.label, required this.active, required this.onTap});
+  const _WinampToggleButton({required this.label, required this.active, required this.onTap, this.labelColor});
   final String label; final bool active; final VoidCallback onTap;
+  final Color? labelColor; // Phase 52: optional custom color for active state
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
@@ -902,7 +912,7 @@ class _WinampToggleButton extends StatelessWidget {
           border: Border.all(color: WinampColors.metalDarker, width: 1)),
         child: Center(child: Text(label,
           style: lcdStyle(size: 14,
-            color: active ? WinampColors.lcdText : WinampColors.metalDarker)
+            color: active ? (labelColor ?? WinampColors.lcdText) : WinampColors.metalDarker)
               .copyWith(fontWeight: FontWeight.bold))),
       ),
     );

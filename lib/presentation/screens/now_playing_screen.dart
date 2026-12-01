@@ -9,6 +9,7 @@
 // ============================================================================
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -270,15 +271,14 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                   color: _showPlaylist ? p.accentHot : p.textMuted,
                   onPressed: () => setState(() => _showPlaylist = !_showPlaylist),
                 ),
-                // Phase 45: NRM (loudness normalization) toggle.
-                // Shows gain in dB below icon when active (e.g. "-6.0"),
-                // "---" while scanning, nothing when inactive.
+                // Phase 45/51/52: NRM toggle with color gradation.
+                // orange=reduced (loud), green=normal, cyan=boosted (quiet).
                 GestureDetector(
                   onTap: () => playback.setLoudnessEnabled(!nrmEnabled),
                   child: Tooltip(
                     message: nrmEnabled
                         ? (nrmGainDb != null
-                            ? 'Нормализация: ${nrmGainDb!.toStringAsFixed(1)} dB'
+                            ? 'Нормализация: ${(math.pow(10.0, nrmGainDb! / 20.0) * 100).round()}%'
                             : 'Нормализация: сканирование...')
                         : 'Нормализация выключена',
                     child: Column(
@@ -287,17 +287,33 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> {
                         Icon(
                           nrmEnabled ? Icons.equalizer : Icons.equalizer_outlined,
                           size: 20,
-                          color: nrmEnabled ? p.accentHot : p.textMuted,
+                          color: nrmEnabled
+                              ? (nrmGainDb == null
+                                  ? Colors.amber
+                                  : nrmGainDb! < -0.1
+                                      ? Colors.orange.shade400
+                                      : nrmGainDb! > 0.1
+                                          ? Colors.cyan.shade300
+                                          : p.accentHot)
+                              : p.textMuted,
                         ),
                         if (nrmEnabled) ...[
                           const SizedBox(height: 2),
                           Text(
                             nrmGainDb != null
-                                ? '${nrmGainDb!.toStringAsFixed(1)}'
+                                ? '${(math.pow(10.0, nrmGainDb! / 20.0) * 100).round()}%'
                                 : '---',
                             style: TextStyle(
                               fontSize: 9,
-                              color: nrmEnabled ? p.accentHot : p.textMuted,
+                              color: nrmEnabled
+                                  ? (nrmGainDb == null
+                                      ? Colors.amber
+                                      : nrmGainDb! < -0.1
+                                          ? Colors.orange.shade400
+                                          : nrmGainDb! > 0.1
+                                              ? Colors.cyan.shade300
+                                              : p.accentHot)
+                                  : p.textMuted,
                               fontWeight: FontWeight.w500,
                             ),
                           ),

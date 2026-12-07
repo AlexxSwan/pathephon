@@ -173,88 +173,95 @@ class TagReaderPlugin : FlutterPlugin, MethodCallHandler {
                 return -20.0
             }
 
-            // Seek to 30% of the track (avoid silence at start/end).
+            // Phase 53: scan 3 fragments at 20%, 50%, 80% for better accuracy.
+            // 2 seconds per position = 6 seconds total from different parts.
             val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                 format.getLong(MediaFormat.KEY_DURATION)
             } else 0L
             Log.i(TAG, "scanLoudness: durationUs=$durationUs")
-            if (durationUs > 0) {
-                try {
-                    extractor.seekTo(durationUs * 30 / 100, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    Log.i(TAG, "scanLoudness: seeked to ${durationUs * 30 / 100}us")
-                } catch (e: Exception) {
-                    Log.w(TAG, "scanLoudness: seek failed, reading from start: ${e.message}")
-                }
-            }
 
             val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 44100
-            val samplesToCollect = sampleRate * 3  // 3 seconds of audio
-            var samplesCollected = 0
-            var sumSquares = 0.0
-            var inputDone = false
-            var outputDone = false
-            var iterations = 0
-            var inputBuffersQueued = 0
-            var outputBuffersReceived = 0
+            val samplesPerPosition = sampleRate * 2  // 2 seconds per position
+            val seekFractions = if (durationUs > 0) listOf(0.20, 0.50, 0.80) else listOf(0.0)
+            var totalSamples = 0
+            var totalSumSquares = 0.0
             val info = MediaCodec.BufferInfo()
-            val maxIterations = 2000  // safety limit (~20 sec at 10ms/iter)
+            val maxIterPerPos = 1000  // safety limit per position
 
-            while (!outputDone && samplesCollected < samplesToCollect && iterations < maxIterations) {
-                iterations++
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(10000)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                inputDone = true
-                                Log.i(TAG, "scanLoudness: input EOS after $inputBuffersQueued buffers")
-                            } else {
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
-                                extractor.advance()
-                                inputBuffersQueued++
+            for ((posIdx, fraction) in seekFractions.withIndex()) {
+                val seekTarget = (durationUs * fraction).toLong()
+                if (durationUs > 0) {
+                    try {
+                        extractor.seekTo(seekTarget, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        Log.i(TAG, "scanLoudness: pos ${posIdx+1}/${seekFractions.size} seek ${(fraction*100).toInt()}% (${seekTarget}us)")
+                    } catch (e: Exception) {
+                        Log.w(TAG, "scanLoudness: seek failed at pos $posIdx: ${e.message}")
+                    }
+                }
+
+                // Flush codec to clear buffered data from previous position.
+                codec.flush()
+
+                var posSamples = 0
+                var inputDone = false
+                var outputDone = false
+                var iterations = 0
+
+                while (!outputDone && posSamples < samplesPerPosition && iterations < maxIterPerPos) {
+                    iterations++
+                    if (!inputDone) {
+                        val inIdx = codec.dequeueInputBuffer(10000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
                             }
                         }
                     }
+
+                    val outIdx = codec.dequeueOutputBuffer(info, 10000)
+                    if (outIdx >= 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val sb = outBuf.duplicate().order(ByteOrder.nativeOrder())
+                            sb.position(info.offset)
+                            sb.limit(info.offset + info.size)
+                            val numShorts = info.size / 2
+                            for (j in 0 until numShorts) {
+                                if (posSamples >= samplesPerPosition) break
+                                val raw = sb.getShort().toInt()
+                                val sample = raw.toDouble() / 32768.0
+                                totalSumSquares += sample * sample
+                                posSamples++
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
+                    }
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(info, 10000)
-                if (outIdx >= 0) {
-                    outputBuffersReceived++
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0) {
-                        // Phase 50 FIX: use getShort() instead of get() — reads
-                        // 16-bit PCM samples correctly (was reading single bytes).
-                        val sb = outBuf.duplicate().order(ByteOrder.nativeOrder())
-                        sb.position(info.offset)
-                        sb.limit(info.offset + info.size)
-                        val numShorts = info.size / 2
-                        for (j in 0 until numShorts) {
-                            if (samplesCollected >= samplesToCollect) break
-                            val raw = sb.getShort().toInt()
-                            val sample = raw.toDouble() / 32768.0
-                            sumSquares += sample * sample
-                            samplesCollected++
-                        }
-                    }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                }
+                totalSamples += posSamples
+                Log.i(TAG, "scanLoudness: pos ${posIdx+1} done: samples=$posSamples iter=$iterations")
             }
 
-            Log.i(TAG, "scanLoudness: decode loop done: iterations=$iterations inputQueued=$inputBuffersQueued outputReceived=$outputBuffersReceived samples=$samplesCollected")
+            Log.i(TAG, "scanLoudness: all positions done: totalSamples=$totalSamples")
 
-            if (samplesCollected == 0) {
-                Log.w(TAG, "scanLoudness: no samples decoded for $path (in=$inputBuffersQueued out=$outputBuffersReceived iter=$iterations)")
+            if (totalSamples == 0) {
+                Log.w(TAG, "scanLoudness: no samples decoded for $path")
                 return -20.0
             }
-            val rms = Math.sqrt(sumSquares / samplesCollected)
+            val rms = Math.sqrt(totalSumSquares / totalSamples)
             val rmsDb = 20.0 * Math.log10(if (rms > 0.0) rms else 1e-6)
-            Log.i(TAG, "scanLoudness: path=$path rmsDb=${"%.1f".format(rmsDb)} samples=$samplesCollected")
+            Log.i(TAG, "scanLoudness: path=$path rmsDb=${"%.1f".format(rmsDb)} samples=$totalSamples (3 positions)")
             return rmsDb
         } catch (e: Exception) {
             Log.e(TAG, "scanLoudness FAILED: path=$path error=${e.message}", e)

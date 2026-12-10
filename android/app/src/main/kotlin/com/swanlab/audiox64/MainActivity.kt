@@ -21,6 +21,8 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL_ID = "pathephon_playback"
         private const val LAUNCH_CHANNEL = "pathephon/launch_intent"
         private const val BATTERY_CHANNEL = "pathephon/battery"
+        // Phase 54: single-instance flag.
+        @Volatile private var isRunning = false
     }
 
     private var visualizerPlugin: VisualizerPlugin? = null
@@ -33,6 +35,14 @@ class MainActivity : FlutterActivity() {
     private var batteryChannel: MethodChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Phase 54: prevent duplicate instances.
+        if (isRunning) {
+            Log.w(TAG, ">>> onCreate: already running — finishing duplicate")
+            moveTaskToBack(true)
+            finish()
+            return
+        }
+        isRunning = true
         super.onCreate(savedInstanceState)
         Log.i(TAG, ">>> onCreate")
         try {
@@ -239,6 +249,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         visualizerPlugin?.dispose()
         equalizerPlugin?.dispose()
         visualizerPlugin = null

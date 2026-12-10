@@ -595,6 +595,13 @@ class JustAudioPlaybackService implements PlaybackService {
       await _savePosition();
       saveStatistics();
       try { await _prefs.setString('pathephon.last_exit', 'clean'); } catch (_) {}
+      // Phase 54: re-claim MediaSession priority after pause to prevent
+      // MAX (ru.oneme.app) from stealing it. Without this, BT headphone
+      // play command goes to MAX instead of Pathephon.
+      try {
+        _nativeChannel.invokeMethod('reclaimPriority');
+        crashLogger.log('reclaimPriority invoked (after UI pause)');
+      } catch (_) {}
     } catch (e, st) { crashLogger.error('pause() failed', e, st); }
   }
 
